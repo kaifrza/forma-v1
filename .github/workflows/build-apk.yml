@@ -34,6 +34,13 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Init build diagnostics log
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          : > "$RUNNER_TEMP/logs/build.log"
+          echo "Checkout & Init" > "$RUNNER_TEMP/logs/current_step.txt"
+
       - name: Auto-detect latest root ZIP & extract to temp directory
         id: select_zip
         env:
@@ -42,11 +49,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "Auto-detect & Extract ZIP" > "$RUNNER_TEMP/logs/current_step.txt"
           EXTRACT_DIR="$RUNNER_TEMP/forma-src"
           rm -rf "$EXTRACT_DIR"
           mkdir -p "$EXTRACT_DIR"
 
-          SELECTED_ZIP=$(python3 - << 'PYEOF'
+          SELECTED_ZIP=$(python3 - << 'PYEOF' 2>>"$RUNNER_TEMP/logs/build.log"
           import glob, os, re, subprocess, sys
 
           input_zip = os.environ.get("INPUT_ZIP", "").strip()
@@ -97,11 +105,10 @@ jobs:
           PYEOF
           )
 
-          echo "Selected ZIP: $SELECTED_ZIP"
-          unzip -q "$SELECTED_ZIP" -d "$EXTRACT_DIR"
+          echo "Selected ZIP: $SELECTED_ZIP" | tee -a "$RUNNER_TEMP/logs/build.log"
+          unzip -q "$SELECTED_ZIP" -d "$EXTRACT_DIR" 2>&1 | tee -a "$RUNNER_TEMP/logs/build.log"
 
-          # Auto-locate Android Gradle project root inside extracted temp folder
-          GRADLE_DIR=$(python3 - "$EXTRACT_DIR" << 'PYEOF'
+          GRADLE_DIR=$(python3 - "$EXTRACT_DIR" << 'PYEOF' 2>>"$RUNNER_TEMP/logs/build.log"
           import os, sys
 
           root = sys.argv[1]
@@ -117,7 +124,7 @@ jobs:
                   matches.append(dirpath)
 
           if not matches:
-              sys.stderr.write("ERROR: Extracted ZIP ke andar valid Android Gradle project (settings.gradle + app/build.gradle) nahi mila!\n")
+              sys.stderr.write("ERROR: Extracted ZIP ke andar valid Android Gradle project nahi mila!\n")
               sys.exit(1)
 
           matches.sort(key=lambda p: len(p.split(os.sep)))
@@ -125,7 +132,7 @@ jobs:
           PYEOF
           )
 
-          echo "Detected Gradle project: $GRADLE_DIR"
+          echo "Detected Gradle project: $GRADLE_DIR" | tee -a "$RUNNER_TEMP/logs/build.log"
           {
             echo "zip_name=$SELECTED_ZIP"
             echo "gradle_dir=$GRADLE_DIR"
@@ -147,6 +154,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "Setup Fixed Release Keystore" > "$RUNNER_TEMP/logs/current_step.txt"
           SIGN_DIR="$RUNNER_TEMP/forma-signing"
           mkdir -p "$SIGN_DIR"
           KEYSTORE_PATH="$SIGN_DIR/forma-studio.jks"
@@ -179,7 +187,6 @@ jobs:
                 -keypass "$KEY_PASS" \
                 -dname "CN=Forma Studio, OU=Mobile, O=Forma Studio, C=IN"
 
-              # Persist keystore ONCE on a separate orphan branch (never touches main!)
               WORK_KEY="$RUNNER_TEMP/signing-worktree"
               rm -rf "$WORK_KEY"
               git worktree add --orphan -b signing-key "$WORK_KEY"
@@ -204,7 +211,7 @@ jobs:
             | grep -E "SHA256:" | head -n 1 | awk '{print $2}')
 
           if [ -z "$CERT_SHA256" ]; then
-            echo "ERROR: Keystore verification failed (wrong password/alias or corrupt keystore)"
+            echo "ERROR: Keystore verification failed (wrong password/alias or corrupt keystore)" | tee -a "$RUNNER_TEMP/logs/build.log"
             exit 1
           fi
 
@@ -226,11 +233,12 @@ jobs:
       - name: Build Signed Release APK
         shell: bash
         run: |
-          set -euo pipefail
+          set -o pipefail
+          echo "Gradle assembleRelease" > "$RUNNER_TEMP/logs/current_step.txt"
           GRADLE_DIR="${{ steps.select_zip.outputs.gradle_dir }}"
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           if [ ! -d "$SDK_DIR" ]; then
-            echo "ERROR: Android SDK not found at $SDK_DIR"
+            echo "ERROR: Android SDK not found at $SDK_DIR" | tee -a "$RUNNER_TEMP/logs/build.log"
             exit 1
           fi
 
@@ -241,24 +249,24 @@ jobs:
           fi
 
           cd "$GRADLE_DIR"
-          gradle assembleRelease --no-daemon --stacktrace --console=plain
+          gradle assembleRelease --no-daemon --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/logs/build.log"
 
       - name: Verify Release APK & Signature
         id: verify_apk
         shell: bash
         run: |
           set -euo pipefail
+          echo "Verify Release APK & Signature" > "$RUNNER_TEMP/logs/current_step.txt"
           GRADLE_DIR="${{ steps.select_zip.outputs.gradle_dir }}"
           APK_SRC="$GRADLE_DIR/app/build/outputs/apk/release/app-release.apk"
 
           if [ ! -f "$APK_SRC" ]; then
-            echo "ERROR: Signed Release APK not found at $APK_SRC"
-            ls -la "$GRADLE_DIR/app/build/outputs/apk/release/" || true
+            echo "ERROR: Signed Release APK not found at $APK_SRC" | tee -a "$RUNNER_TEMP/logs/build.log"
+            ls -la "$GRADLE_DIR/app/build/outputs/apk/release/" 2>&1 | tee -a "$RUNNER_TEMP/logs/build.log" || true
             exit 1
           fi
 
-          # 1. Verify APK archive integrity
-          python3 - "$APK_SRC" << 'PYEOF'
+          python3 - "$APK_SRC" << 'PYEOF' 2>&1 | tee -a "$RUNNER_TEMP/logs/build.log"
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1], "r") as zf:
               bad = zf.testzip()
@@ -267,15 +275,14 @@ jobs:
               print(f"APK ZIP integrity OK ({len(zf.namelist())} entries)")
           PYEOF
 
-          # 2. Verify APK is signed with our fixed release key (NOT debug key)
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER=$(find "$SDK_DIR/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -n "$APKSIGNER" ]; then
-            SIGN_OUT=$("$APKSIGNER" verify --print-certs "$APK_SRC")
+            SIGN_OUT=$("$APKSIGNER" verify --print-certs "$APK_SRC" 2>&1)
             echo "$SIGN_OUT"
             EXPECTED_HEX=$(echo "${{ steps.signing.outputs.cert_sha256 }}" | tr -d ':' | tr '[:upper:]' '[:lower:]')
             if ! echo "$SIGN_OUT" | tr '[:upper:]' '[:lower:]' | grep -q "$EXPECTED_HEX"; then
-              echo "ERROR: APK is NOT signed with the expected fixed release key!"
+              echo "ERROR: APK is NOT signed with the expected fixed release key!" | tee -a "$RUNNER_TEMP/logs/build.log"
               exit 1
             fi
             echo "Verified: APK signature matches fixed release keystore!"
@@ -312,6 +319,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "Publish GitHub Release" > "$RUNNER_TEMP/logs/current_step.txt"
           APK_OUT="${{ steps.verify_apk.outputs.apk_path }}"
           ZIP_NAME="${{ steps.select_zip.outputs.zip_name }}"
           APP_VER="${{ steps.verify_apk.outputs.app_ver }}"
@@ -343,3 +351,77 @@ jobs:
             echo "- **Signing Cert SHA-256:** \`$CERT_SHA\`"
             echo "- **Repo Status:** Clean (ZIP untouched in root)"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write Copyable Failure Report to Summary
+        if: failure()
+        shell: bash
+        run: |
+          python3 - << 'PYEOF'
+          import os, re
+
+          temp = os.environ.get("RUNNER_TEMP", "/tmp")
+          log_path = os.path.join(temp, "logs", "build.log")
+          step_path = os.path.join(temp, "logs", "current_step.txt")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          zip_name = "${{ steps.select_zip.outputs.zip_name }}" or "unknown"
+          run_num = "${{ github.run_number }}"
+
+          failed_step = "Unknown"
+          if os.path.exists(step_path):
+              failed_step = open(step_path, encoding="utf-8", errors="replace").read().strip() or "Unknown"
+
+          lines = []
+          if os.path.exists(log_path):
+              lines = open(log_path, encoding="utf-8", errors="replace").read().splitlines()
+
+          extracted = []
+
+          # 1. Kotlin / Java / AAPT / R8 direct error lines (clean temp path prefix for readability)
+          err_patterns = re.compile(
+              r'^(e:\s|ERROR:|error:|FAILURE:|Caused by:|Execution failed for task|\* What went wrong:|> Compilation error|> Task :.*FAILED)'
+          )
+          for idx, line in enumerate(lines):
+              if err_patterns.search(line.strip()):
+                  clean = re.sub(r'file:///.*?/forma-src/', '', line)
+                  extracted.append(clean)
+                  # Include up to 2 context lines after "* What went wrong:" or "e: "
+                  if line.strip().startswith(("* What went wrong:", "e: ")):
+                      for j in range(idx + 1, min(len(lines), idx + 3)):
+                          nxt = lines[j].strip()
+                          if nxt and not nxt.startswith("at ") and not err_patterns.search(nxt):
+                              extracted.append("  " + re.sub(r'file:///.*?/forma-src/', '', nxt))
+
+          # Deduplicate while preserving order
+          seen = set()
+          unique_errs = []
+          for l in extracted:
+              if l not in seen:
+                  seen.add(l)
+                  unique_errs.append(l)
+
+          if not unique_errs:
+              unique_errs = [re.sub(r'file:///.*?/forma-src/', '', l) for l in lines[-50:]] or ["No build log captured."]
+
+          # Cap to 80 lines so Summary stays compact and 1-tap copyable
+          report_body = "\n".join(unique_errs[:80])
+
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write(f"## Build Failed (Run #{run_num})\n")
+                  sf.write(f"- **Source ZIP:** `{zip_name}`\n")
+                  sf.write(f"- **Failed Step:** `{failed_step}`\n\n")
+                  sf.write("### Exact Error Report (Tap Copy button below)\n")
+                  sf.write("```text\n")
+                  sf.write(f"ZIP: {zip_name} | Step: {failed_step} | Run: #{run_num}\n")
+                  sf.write("=" * 60 + "\n")
+                  sf.write(report_body + "\n")
+                  sf.write("```\n")
+          PYEOF
+
+      - name: Upload Full Failure Log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-log-run-${{ github.run_number }}
+          path: ${{ runner.temp }}/logs/build.log
+          retention-days: 7
