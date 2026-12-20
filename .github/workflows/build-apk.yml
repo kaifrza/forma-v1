@@ -1,0 +1,345 @@
+name: Build Signed Release APK (From Latest Root ZIP)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '*.zip'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'Optional: specific root .zip filename (leave blank for latest)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: forma-release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release-apk:
+    name: Extract Latest ZIP & Build Signed Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (read-only for ZIPs)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Auto-detect latest root ZIP & extract to temp directory
+        id: select_zip
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip_file }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRACT_DIR="$RUNNER_TEMP/forma-src"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+
+          SELECTED_ZIP=$(python3 - << 'PYEOF'
+          import glob, os, re, subprocess, sys
+
+          input_zip = os.environ.get("INPUT_ZIP", "").strip()
+          event_name = os.environ.get("EVENT_NAME", "")
+
+          root_zips = sorted(
+              os.path.basename(p) for p in glob.glob("*.zip") if os.path.isfile(p)
+          )
+          if not root_zips:
+              sys.stderr.write("ERROR: Repo root me koi .zip file nahi mili!\n")
+              sys.exit(1)
+
+          def git_commit_ts(fname):
+              try:
+                  out = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%ct", "--", fname],
+                      text=True, stderr=subprocess.DEVNULL
+                  ).strip()
+                  return int(out) if out.isdigit() else 0
+              except Exception:
+                  return 0
+
+          def natural_key(s):
+              return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', s)]
+
+          if input_zip:
+              if input_zip not in root_zips:
+                  sys.stderr.write(f"ERROR: '{input_zip}' repo root me nahi mili. Available: {root_zips}\n")
+                  sys.exit(1)
+              chosen = input_zip
+          else:
+              candidates = []
+              if event_name == "push":
+                  try:
+                      changed = subprocess.check_output(
+                          ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"],
+                          text=True, stderr=subprocess.DEVNULL
+                      ).splitlines()
+                      candidates = [f for f in changed if "/" not in f and f.endswith(".zip") and f in root_zips]
+                  except Exception:
+                      candidates = []
+
+              pool = candidates if candidates else root_zips
+              pool.sort(key=lambda f: (git_commit_ts(f), natural_key(f)), reverse=True)
+              chosen = pool[0]
+
+          print(chosen)
+          PYEOF
+          )
+
+          echo "Selected ZIP: $SELECTED_ZIP"
+          unzip -q "$SELECTED_ZIP" -d "$EXTRACT_DIR"
+
+          # Auto-locate Android Gradle project root inside extracted temp folder
+          GRADLE_DIR=$(python3 - "$EXTRACT_DIR" << 'PYEOF'
+          import os, sys
+
+          root = sys.argv[1]
+          matches = []
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = [d for d in dirnames if d not in {".git", ".gradle", "build", "__MACOSX"}]
+              has_settings = "settings.gradle.kts" in filenames or "settings.gradle" in filenames
+              has_app = (
+                  os.path.isfile(os.path.join(dirpath, "app", "build.gradle.kts")) or
+                  os.path.isfile(os.path.join(dirpath, "app", "build.gradle"))
+              )
+              if has_settings and has_app:
+                  matches.append(dirpath)
+
+          if not matches:
+              sys.stderr.write("ERROR: Extracted ZIP ke andar valid Android Gradle project (settings.gradle + app/build.gradle) nahi mila!\n")
+              sys.exit(1)
+
+          matches.sort(key=lambda p: len(p.split(os.sep)))
+          print(matches[0])
+          PYEOF
+          )
+
+          echo "Detected Gradle project: $GRADLE_DIR"
+          {
+            echo "zip_name=$SELECTED_ZIP"
+            echo "gradle_dir=$GRADLE_DIR"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Fixed Release Signing Keystore
+        id: signing
+        env:
+          FORMA_KEYSTORE_BASE64: ${{ secrets.FORMA_KEYSTORE_BASE64 }}
+          FORMA_STORE_PASSWORD_SECRET: ${{ secrets.FORMA_STORE_PASSWORD }}
+          FORMA_KEY_ALIAS_SECRET: ${{ secrets.FORMA_KEY_ALIAS }}
+          FORMA_KEY_PASSWORD_SECRET: ${{ secrets.FORMA_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIGN_DIR="$RUNNER_TEMP/forma-signing"
+          mkdir -p "$SIGN_DIR"
+          KEYSTORE_PATH="$SIGN_DIR/forma-studio.jks"
+
+          STORE_PASS="${FORMA_STORE_PASSWORD_SECRET:-FormaFixedKey2026}"
+          KEY_ALIAS="${FORMA_KEY_ALIAS_SECRET:-formastudio}"
+          KEY_PASS="${FORMA_KEY_PASSWORD_SECRET:-FormaFixedKey2026}"
+
+          echo "::add-mask::$STORE_PASS"
+          echo "::add-mask::$KEY_PASS"
+
+          if [ -n "$FORMA_KEYSTORE_BASE64" ]; then
+            echo "Using fixed signing keystore from GitHub Secret FORMA_KEYSTORE_BASE64"
+            echo "$FORMA_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          else
+            git fetch origin signing-key 2>/dev/null || true
+            if git cat-file -e origin/signing-key:forma-studio.jks 2>/dev/null; then
+              echo "Restoring fixed signing keystore from orphan 'signing-key' branch"
+              git show origin/signing-key:forma-studio.jks > "$KEYSTORE_PATH"
+            else
+              echo "First run: generating permanent 2048-bit RSA release keystore..."
+              keytool -genkeypair -v \
+                -keystore "$KEYSTORE_PATH" \
+                -storetype PKCS12 \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -alias "$KEY_ALIAS" \
+                -storepass "$STORE_PASS" \
+                -keypass "$KEY_PASS" \
+                -dname "CN=Forma Studio, OU=Mobile, O=Forma Studio, C=IN"
+
+              # Persist keystore ONCE on a separate orphan branch (never touches main!)
+              WORK_KEY="$RUNNER_TEMP/signing-worktree"
+              rm -rf "$WORK_KEY"
+              git worktree add --orphan -b signing-key "$WORK_KEY"
+              cp "$KEYSTORE_PATH" "$WORK_KEY/forma-studio.jks"
+              (
+                cd "$WORK_KEY"
+                git config user.name "forma-release-bot"
+                git config user.email "forma-release-bot@users.noreply.github.com"
+                git add forma-studio.jks
+                git commit -m "chore(signing): initialize permanent release keystore"
+                git push origin signing-key
+              )
+              git worktree remove --force "$WORK_KEY" || rm -rf "$WORK_KEY"
+              echo "Saved fixed keystore to orphan branch 'signing-key'"
+            fi
+          fi
+
+          CERT_SHA256=$(keytool -list -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$STORE_PASS" \
+            -alias "$KEY_ALIAS" 2>/dev/null \
+            | grep -E "SHA256:" | head -n 1 | awk '{print $2}')
+
+          if [ -z "$CERT_SHA256" ]; then
+            echo "ERROR: Keystore verification failed (wrong password/alias or corrupt keystore)"
+            exit 1
+          fi
+
+          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+          {
+            echo "FORMA_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "FORMA_STORE_PASSWORD=$STORE_PASS"
+            echo "FORMA_KEY_ALIAS=$KEY_ALIAS"
+            echo "FORMA_KEY_PASSWORD=$KEY_PASS"
+          } >> "$GITHUB_ENV"
+
+          echo "Fixed Release Keystore Ready (SHA-256: $CERT_SHA256)"
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build Signed Release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_DIR="${{ steps.select_zip.outputs.gradle_dir }}"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            echo "ERROR: Android SDK not found at $SDK_DIR"
+            exit 1
+          fi
+
+          echo "sdk.dir=$SDK_DIR" > "$GRADLE_DIR/local.properties"
+          SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          fi
+
+          cd "$GRADLE_DIR"
+          gradle assembleRelease --no-daemon --stacktrace --console=plain
+
+      - name: Verify Release APK & Signature
+        id: verify_apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_DIR="${{ steps.select_zip.outputs.gradle_dir }}"
+          APK_SRC="$GRADLE_DIR/app/build/outputs/apk/release/app-release.apk"
+
+          if [ ! -f "$APK_SRC" ]; then
+            echo "ERROR: Signed Release APK not found at $APK_SRC"
+            ls -la "$GRADLE_DIR/app/build/outputs/apk/release/" || true
+            exit 1
+          fi
+
+          # 1. Verify APK archive integrity
+          python3 - "$APK_SRC" << 'PYEOF'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              bad = zf.testzip()
+              if bad is not None:
+                  raise RuntimeError(f"Corrupt APK entry: {bad}")
+              print(f"APK ZIP integrity OK ({len(zf.namelist())} entries)")
+          PYEOF
+
+          # 2. Verify APK is signed with our fixed release key (NOT debug key)
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(find "$SDK_DIR/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            SIGN_OUT=$("$APKSIGNER" verify --print-certs "$APK_SRC")
+            echo "$SIGN_OUT"
+            EXPECTED_HEX=$(echo "${{ steps.signing.outputs.cert_sha256 }}" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+            if ! echo "$SIGN_OUT" | tr '[:upper:]' '[:lower:]' | grep -q "$EXPECTED_HEX"; then
+              echo "ERROR: APK is NOT signed with the expected fixed release key!"
+              exit 1
+            fi
+            echo "Verified: APK signature matches fixed release keystore!"
+          fi
+
+          APP_VER=$(grep -E 'versionName\s*=' "$GRADLE_DIR/app/build.gradle.kts" 2>/dev/null | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          APP_VER="${APP_VER:-1.0.0}"
+
+          OUT_DIR="$RUNNER_TEMP/release-apk"
+          mkdir -p "$OUT_DIR"
+          APK_OUT="$OUT_DIR/Forma-Studio-Release.apk"
+          cp "$APK_SRC" "$APK_OUT"
+
+          APK_SIZE=$(du -h "$APK_OUT" | cut -f1)
+          APK_SHA256=$(sha256sum "$APK_OUT" | awk '{print $1}')
+
+          {
+            echo "apk_path=$APK_OUT"
+            echo "app_ver=$APP_VER"
+            echo "apk_size=$APK_SIZE"
+            echo "apk_sha256=$APK_SHA256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Forma-Studio-Release-v${{ steps.verify_apk.outputs.app_ver }}-build${{ github.run_number }}
+          path: ${{ steps.verify_apk.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Publish Direct APK to GitHub Releases (latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_OUT="${{ steps.verify_apk.outputs.apk_path }}"
+          ZIP_NAME="${{ steps.select_zip.outputs.zip_name }}"
+          APP_VER="${{ steps.verify_apk.outputs.app_ver }}"
+          APK_SIZE="${{ steps.verify_apk.outputs.apk_size }}"
+          APK_SHA="${{ steps.verify_apk.outputs.apk_sha256 }}"
+          CERT_SHA="${{ steps.signing.outputs.cert_sha256 }}"
+
+          NOTES="Built automatically from \`$ZIP_NAME\` (Run #${{ github.run_number }}).
+
+          - **Version:** \`v$APP_VER\`
+          - **APK Size:** \`$APK_SIZE\`
+          - **APK SHA-256:** \`$APK_SHA\`
+          - **Release Signing Cert SHA-256:** \`$CERT_SHA\`"
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "$APK_OUT" --clobber
+            gh release edit latest --title "Forma Studio v$APP_VER (Build #${{ github.run_number }})" --notes "$NOTES"
+          else
+            gh release create latest "$APK_OUT" \
+              --title "Forma Studio v$APP_VER (Build #${{ github.run_number }})" \
+              --notes "$NOTES"
+          fi
+
+          {
+            echo "## Forma Studio Release APK Built"
+            echo "- **Source ZIP:** \`$ZIP_NAME\`"
+            echo "- **App Version:** \`v$APP_VER\`"
+            echo "- **APK Size:** \`$APK_SIZE\`"
+            echo "- **Signing Cert SHA-256:** \`$CERT_SHA\`"
+            echo "- **Repo Status:** Clean (ZIP untouched in root)"
+          } >> "$GITHUB_STEP_SUMMARY"
